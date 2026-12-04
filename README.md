@@ -135,7 +135,7 @@ Caveat: $\beta_{ref}$ raises **all of R uniformly** — no spatial re-weighting 
 Run once per denoiser forward (at the first active logit block; all other blocks reuse the result). With x the block's input features and slice groups G(t):
 
 $$
-\mu_t=\operatorname{mean}_{rows\in G(t)}\, x \ \text{(float32, per channel)},\qquad
+\mu_t=\mathrm{mean}_{rows\in G(t)}\, x \ \text{(float32, per channel)},\qquad
 tv_t=\frac{1}{C}\sum_c\left|\mu_{t+1,c}-\mu_{t,c}\right|,
 $$
 

@@ -137,7 +137,7 @@ $$
 每次去噪 forward 只跑一次（在第一个启用的 logit 层，其余层复用结果）。x 为本层输入特征，按片分组：
 
 $$
-\mu_t=\operatorname{mean}_{rows\in G(t)}\, x \ \text{(float32, 逐通道)},\qquad
+\mu_t=\mathrm{mean}_{rows\in G(t)}\, x \ \text{(float32, 逐通道)},\qquad
 tv_t=\frac{1}{C}\sum_c\left|\mu_{t+1,c}-\mu_{t,c}\right|,
 $$
 
