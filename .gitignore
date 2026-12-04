@@ -1,0 +1,11 @@
+*.md
+!README.md
+/DESIGN_PLAIN.html
+test_*.py
+bench_*.py
+tests/
+*.bak
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
