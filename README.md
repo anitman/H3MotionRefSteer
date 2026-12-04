@@ -115,9 +115,9 @@ and $s'_{ij}=s_{ij}$ for every non-motion query (which then runs the completely 
 **Dose calculus.** Adding $\beta_{ref}$ multiplies the reference columns' odds by $e^{\beta_{ref}}$, so the reference mass moves from $p_0$ to
 
 $$
-p^{*}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
+p^{\ast}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
 \quad\Longleftrightarrow\quad
-\beta_{ref}\ge \ln\frac{p^{*}/(1-p^{*})}{p_0/(1-p_0)} .
+\beta_{ref}\ge \ln\frac{p^{\ast}/(1-p^{\ast})}{p_0/(1-p_0)} .
 $$
 
 The attention-weighting experiment (E8) measured baseline $p_0\approx 7\%$; the target was ≈25%:

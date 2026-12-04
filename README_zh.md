@@ -117,9 +117,9 @@ $$
 **剂量演算。** 加 $\beta_{ref}$ 等价于把参考列的胜算（odds）乘 $e^{\beta_{ref}}$，参考质量从 $p_0$ 抬到
 
 $$
-p^{*}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
+p^{\ast}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
 \quad\Longleftrightarrow\quad
-\beta_{ref}\ge \ln\frac{p^{*}/(1-p^{*})}{p_0/(1-p_0)} .
+\beta_{ref}\ge \ln\frac{p^{\ast}/(1-p^{\ast})}{p_0/(1-p_0)} .
 $$
 
 注意力称重实验（E8）实测基线 $p_0\approx 7\%$，目标 ≈25%：
