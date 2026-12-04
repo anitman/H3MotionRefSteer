@@ -246,7 +246,7 @@ $score_t>thr$ 的片 t 判为动作片。这是**整片级特征均值粗筛**�
 
 ## 测试与性能
 
-`test_attention.py`（本仓 `.gitignore` 忽略，作者本地保留）：CPU 与 CUDA 各 15 项——独立 softmax 参考解验证两种偏置及组合、未选 query 与官方输出逐位一致、零偏置=原生路径、V 增益不动 Q/K、后端 mask 契约、不支持 mask 时的回退、MODEL-only 接口、显存预留的失败恢复等。
+`test_attention.py`（本仓 `.gitignore` 忽略，作者本地保留）：CPU 与 CUDA 各 26 项——独立 softmax 参考解验证两种偏置及组合、未选 query 与官方输出逐位一致、零偏置=原生路径、V 增益不动 Q/K、后端 mask 契约、不支持 mask 时的回退、MODEL-only 接口、显存预留的失败恢复等。
 
 `bench_attention.py`（缩小规模基准，32768 token 单观测）：PyTorch 后端偏置开销 +15%、kitchen INT8 +39%，INT8 与 PyTorch 输出 RMS 差 ~1.69%。**不等于整条工作流的开销**。
 

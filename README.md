@@ -243,7 +243,7 @@ This node was argued into existence by a chain of A/B tests and regression exper
 
 ## Tests & performance
 
-`test_attention.py` (kept locally; ignored by this repo's `.gitignore`): 15 checks each on CPU and CUDA — independent-softmax reference solutions for both biases and their composition, bit-exact agreement with the official path on unselected queries, zero-bias = native path, V gain leaves Q/K untouched, backend mask contract, fallback when masked kernels are unavailable, MODEL-only interface, VRAM-reservation failure recovery.
+`test_attention.py` (kept locally; ignored by this repo's `.gitignore`): 26 checks each on CPU and CUDA — independent-softmax reference solutions for both biases and their composition, bit-exact agreement with the official path on unselected queries, zero-bias = native path, V gain leaves Q/K untouched, backend mask contract, fallback when masked kernels are unavailable, MODEL-only interface, VRAM-reservation failure recovery.
 
 `bench_attention.py` (reduced-scale bench, 32768 tokens, single observation): +15% overhead (PyTorch biased vs unbiased), +39% (kitchen INT8); INT8-vs-PyTorch output RMS difference ~1.69%. **Not** whole-workflow overhead.
 
