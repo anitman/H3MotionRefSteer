@@ -1,0 +1,27 @@
+{
+  "version": "v0.2.0-roi.1",
+  "node_class": "H3MotionRefSteer",
+  "description": "Parameter recipe, not a runnable ComfyUI workflow. Replace motion_tokens and ROI with the actual target before comparing. Strengths and blocks are experimental, not recommended defaults.",
+  "fixed_workflow_fields": [
+    "seed", "initial_latent", "prompt", "references", "model_weights", "vae_weights",
+    "sampler", "sigmas", "steps", "resolution", "attention_backend", "dtype", "video_encoding"
+  ],
+  "common_inputs": {
+    "motion_tokens": "1",
+    "ref_gain": 1.0,
+    "gain_blocks": "0-49",
+    "live_detect": "off",
+    "sensitivity": 1.0,
+    "logit_blocks": "20-29",
+    "roi_feather": 0.15
+  },
+  "arms": [
+    {"name": "baseline", "query_roi": "", "logit_ref": 0.0, "logit_nb": 0.0},
+    {"name": "whole_neighbor_weak", "query_roi": "", "logit_ref": 0.0, "logit_nb": 0.5},
+    {"name": "roi_neighbor_weak", "query_roi": "0.35,0.15,0.65,0.45", "logit_ref": 0.0, "logit_nb": 0.5},
+    {"name": "roi_neighbor_medium", "query_roi": "0.35,0.15,0.65,0.45", "logit_ref": 0.0, "logit_nb": 1.0},
+    {"name": "roi_reference_only", "query_roi": "0.35,0.15,0.65,0.45", "logit_ref": 0.5, "logit_nb": 0.0},
+    {"name": "roi_combined", "query_roi": "0.35,0.15,0.65,0.45", "logit_ref": 0.5, "logit_nb": 0.5},
+    {"name": "roi_hard_edge", "query_roi": "0.35,0.15,0.65,0.45", "roi_feather": 0.0, "logit_ref": 0.0, "logit_nb": 0.5}
+  ]
+}

@@ -4,6 +4,8 @@
 /DESIGN_PLAIN.html
 test_*.py
 bench_*.py
+!test_attention.py
+!bench_attention.py
 tests/
 *.bak
 *.log

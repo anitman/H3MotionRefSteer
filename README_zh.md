@@ -2,6 +2,50 @@
 
 [English](README.md) | 简体中文
 
+## v0.2.0-roi.1：局部 query 偏置实验
+
+新增可选 `query_roi`、`roi_feather`，只在选中时间片的目标矩形内施加 `logit_ref` / `logit_nb`。不增加时间片或采样轮次，保留原生 RoPE、MODEL-only 接口及已有参数顺序。ROI 默认为空，保持旧的整片行为。`logit_nb` 现在无需 `ref_img` 也能独立运行；参考偏置与 V gain 仍需要参考视觉行。
+
+这是数值验证通过的实验功能，**尚未验证成片画质提升，也未证明优于 De-RoPE**。下文历史离线测量与参数经验不等于本版本的画质结论。
+
+| 新参数 | 默认 | 语义 |
+|---|---|---|
+| `query_roi` | 空 | `x0,y0,x1,y1`，归一化的左、上、右、下边界，范围 0–1；例如 `0.35,0.15,0.65,0.45`。只框目标 query，不裁参考 key。 |
+| `roi_feather` | 0.15 | 各轴向内羽化的宽度，占 ROI 宽/高的比例。0 为硬边；非零使用 smoothstep 后量化到 `0,.25,.5,.75,1`，控制分组调用数量。空 ROI 时无作用。 |
+
+位置按实际 H3 DiT 网格的 patch 中心选择，包含原生 patch padding；常规分辨率下一个 DiT token 对应约 32×32 像素。不会把 RoPE 的面积归一化坐标误当像素坐标。框过小、没有任何非零权重 token 时明确报错。矩形固定在画布上，不会自动跟脸；脸移出选区后，该脸不再直接接受偏置。
+
+`motion_tokens` 仍是 **0 起始 latent 时间片索引**，时间跨度按 `(1,4,4,4,4)` 重复，不能用输出帧号除以 4。第一轮用 `live_detect=off` 和手填时间片。`auto` 的整片均值检测本版未改，不是局部人脸检测。ROI 不限制 `ref_gain`，做局部对照时保持 `ref_gain=1`。未选 query 在本次 attention 不直接加偏置，但后续层可能传播变化，不能保证最终背景像素不变。
+
+### 固定输入对照
+
+使用 [examples/roi_ab.json](examples/roi_ab.json) 中的参数组；这是节点参数配方，不是可直接排队的完整工作流。先将示例时间片和矩形改成真实坏脸片段的位置，之后固定种子、输入、模型、参考图、采样器、步数、分辨率、解码与视频编码设置，仅切换参数组：零偏置 → 整片邻帧偏置 → ROI 邻帧偏置 → ROI 参考偏置 → 两者组合。其中 `0.5/1.0` 强度和 `20-29` 层仅用于控制实验，**不是推荐剂量或已验证层范围**。
+
+保存连续视频、相同时刻的原始帧和脸部裁剪；记录身份、背景、动作连续性、闪烁、接缝、耗时、峰值显存。没有改善或出现回归时清空 ROI/关闭 logit，保留基线。不要只凭单张截图接受结果。本次没有可用的用户指定成片对照输入，未提交生成任务或重启 ComfyUI。
+
+### 验证记录（2026-12-04）
+
+CPU、CUDA 各 26 项通过：独立 softmax 数学对照、非方形/乱序网格与时间映射、硬边与分级羽化、未选 query、无参考邻帧偏置、零强度、原生 RoPE/shape、广播 mask/后端回退、forward 正常/异常释放、原有显存准备与接口测试。
+
+```powershell
+python -B test_attention.py
+$env:H3MS_TEST_DEVICE = 'cuda'
+python -B test_attention.py
+$env:H3MS_BENCH_TOKENS = '32768'
+python -B bench_attention.py
+```
+
+使用安装了 ComfyUI 依赖的 Python。实测环境 Python 3.13、PyTorch 2.13.0+cu130、RTX PRO 6000 Blackwell，42 heads、head_dim=128、BF16；每项预热 2 次、测量 3 次。以下是 32768 token **单层 attention** 的一次观测，不含模型加载、QKV 投影和 ROI 映射建立，不是整条视频工作流时间：
+
+| 后端 | 原生无偏置 ms | 整片偏置 ms | 小 ROI 羽化 ms | 额外峰值 MiB：无偏置 / 整片 / ROI |
+|---|---:|---:|---:|---|
+| PyTorch | 64.44 | 71.98 | 72.16 | 336.0 / 420.13 / 348.37 |
+| Kitchen INT8 | 37.19 | 51.70 | 52.99 | 1177.50 / 819.60 / 1177.50 |
+
+小 ROI 选中 1568/32768 个 query。分组只分配 `[1,1,1,S]` key 偏置，query 每块最多 4096；辅助索引仅存活于本次 forward。**更局部不保证更快或更省显存**：4096 token 时 PyTorch 原整片 1.15 ms、ROI 2.00 ms；扩大到所有时间片、近全画面羽化时，32768 token 的 PyTorch / INT8 分别为 85.77 / 92.03 ms。INT8 对 PyTorch 的 ROI 相对 RMS 差约 1.69%；长视频与完整模型显存行为尚未验证。
+
+---
+
 针对 MiniMax H3（ComfyUI 本地版）**Ref2VA 参考生视频**的免训练推理期注意力干预节点：不重训、不改权重，在采样时把注意力"扶一把"——动作剧烈的时间片上强制多看参考图、少抄相邻帧，专治**大动作时溶脸、换脸、人物漂移**。
 
 - 节点名：`H3 Motion Ref-Steer`（类别 `minimax_h3/steering`）
@@ -57,7 +101,7 @@ latent 不经过本节点——`MiniMaxH3ReferenceToVideo` 出来的 latent 照�
 | `logit_blocks` | `0-49` | logit 偏置生效层。实测 block24 邻帧劫持最重（40.6%），建议全带 0-49 |
 | `live_detect` | `auto` | `auto` = 采样时读模型特征自检动作片（每次 forward 只在第一个启用 logit 层检测一次）；`off` = 用 `motion_tokens` 手填 |
 | `sensitivity` | 1.0 | 自检阈值系数，越大越挑剔。**不是人脸强度** |
-| `motion_tokens` | 空 | 手填 latent 时间片，如 `89-92`。⚠ 索引从 **0** 起、单位是 **latent 时间片不是帧号**（时间按 4x patch 压缩）。`live_detect=off` 且留空 = 彻底关 logit 干预 |
+| `motion_tokens` | 空 | 手填 latent 时间片，如 `89-92`。索引从 **0** 起，跨度按 `(1,4,4,4,4)` 重复，不是输出帧号。`live_detect=off` 且留空 = 关闭 logit 干预 |
 
 ### 推荐起手
 

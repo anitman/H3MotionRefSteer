@@ -5,6 +5,7 @@ rows can receive a positive reference-key bias and a negative adjacent-frame
 bias. The node patches MODEL only; it never receives or emits a latent.
 Runtime maps belong to one model forward and are shared only by its blocks.
 """
+import math
 import os
 import threading
 
@@ -138,7 +139,49 @@ def _live_motion(h, layout, sensitivity):
     return [int(i) for i in torch.nonzero(score > thr).flatten()]
 
 
-def _logit_maps(layout, groups, motion, S):
+def _parse_roi(spec, feather):
+    """Normalized target rectangle; blank retains legacy whole-slice steering."""
+    if not math.isfinite(feather) or not 0.0 <= feather <= 0.5:
+        raise ValueError("roi_feather must be finite and between 0 and 0.5")
+    if not str(spec).strip():
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v.strip()) for v in str(spec).split(","))
+    except ValueError as exc:
+        raise ValueError("query_roi must be x0,y0,x1,y1 in normalized target coordinates") from exc
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or not (
+            0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+        raise ValueError("query_roi requires 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+    return x0, y0, x1, y1
+
+
+def _roi_weights(positions, roi, feather):
+    """Map actual H3 spatial coordinates to normalized DiT patch centers.
+
+    H3 RoPE coordinates are area-normalized, not pixel coordinates. Rank each
+    spatial axis instead of assuming a square grid or flattening order. The
+    target grid includes native patch padding. No latent/frame conversion.
+    Four nonzero weight levels bound masked calls to four per selected slice
+    (before query chunking), with no query-by-key bias allocation.
+    """
+    coordinates = []
+    for axis in (2, 1):  # x, y
+        values, ranks = torch.unique(positions[:, axis], sorted=True, return_inverse=True)
+        coordinates.append((ranks.to(torch.float64) + 0.5) / values.numel())
+    x, y = coordinates
+    x0, y0, x1, y1 = roi
+    inside = (x >= x0) & (x < x1) & (y >= y0) & (y < y1)
+    if feather == 0:
+        return inside.to(torch.float32)
+    # Feather inward on each axis, as a fraction of that rectangle's extent.
+    wx = torch.minimum(x - x0, x1 - x) / ((x1 - x0) * feather)
+    wy = torch.minimum(y - y0, y1 - y) / ((y1 - y0) * feather)
+    w = torch.minimum(wx, wy).clamp(0, 1)
+    w = w.square() * (3 - 2 * w)  # smoothstep, then nearest quarter
+    return (w.mul(4).round().div(4) * inside).to(torch.float32)
+
+
+def _logit_maps(layout, groups, motion, S, roi=None, feather=0.15, device=None):
     """Partition queries by time slice; bias is constant across each partition."""
     motion = sorted({t for t in motion if 0 <= t < len(groups)})
     spans = []
@@ -152,7 +195,28 @@ def _logit_maps(layout, groups, motion, S):
     if cursor < S:
         spans.append((cursor, S, None))
     refs = [(int(a), int(b)) for a, b, kind in layout.segments if kind == "ref_img"]
-    return {"motion": motion, "spans": spans, "groups": groups, "refs": refs}
+    maps = {"motion": motion, "spans": spans, "groups": groups, "refs": refs}
+    if roi is not None and motion:
+        selected = torch.zeros(S, dtype=torch.bool)
+        query_groups = []
+        # position_ids is CPU metadata in native PackedLayout. Only compact
+        # index tensors live on the execution device, scoped to this forward.
+        for t in motion:
+            a, b = groups[t]
+            weights = _roi_weights(layout.position_ids[a:b].detach().cpu(), roi, feather)
+            for level in (0.25, 0.5, 0.75, 1.0):
+                rows = torch.nonzero(weights == level).flatten() + a
+                if rows.numel():
+                    selected[rows] = True
+                    query_groups.append((t, level, rows.to(device=device)))
+        count = int(selected.sum())
+        if count == 0:
+            raise ValueError("query_roi selects no DiT patch centers with nonzero weight; enlarge the ROI or reduce roi_feather")
+        maps["query_groups"] = query_groups
+        maps["selected_count"] = count
+        maps["unselected"] = (torch.nonzero(~selected).flatten().to(device=device)
+                              if count * 4 >= S else None)
+    return maps
 
 
 class LogitBiasAttention:
@@ -230,6 +294,8 @@ class LogitBiasAttention:
         if maps is None or not maps["motion"]:
             out = self._attend(q4, k4, v4, None, transformer_options)
             return a.out_proj(out.squeeze(0))
+        if "query_groups" in maps:
+            return self._roi_body(a, q4, k4, v4, maps, transformer_options)
 
         s = q.shape[0]
         spans = maps["spans"]
@@ -257,6 +323,36 @@ class LogitBiasAttention:
                 last = min(first + 4096, stop)
                 part = self._attend(q4[:, :, first:last], k4, v4, bias, transformer_options)
                 out[first:last].copy_(part.squeeze(0))
+        return a.out_proj(out)
+
+    def _roi_body(self, a, q, k, v, maps, transformer_options):
+        """Gather equal-weight queries, attend to all keys, scatter in order."""
+        s = q.shape[2]
+        if maps["selected_count"] * 4 < s:
+            out = self._attend(q, k, v, None, transformer_options).squeeze(0)
+        else:
+            out = q.new_empty((s, a.heads * a.head_dim))
+
+        def attend_rows(rows, bias):
+            for first in range(0, rows.numel(), 4096):
+                chunk = rows[first:first + 4096]
+                queries = q.index_select(2, chunk)
+                part = self._attend(queries, k, v, bias, transformer_options)
+                out.index_copy_(0, chunk, part.squeeze(0))
+
+        if maps["unselected"] is not None:
+            attend_rows(maps["unselected"], None)
+        # One broadcast key vector per time/weight group; never S x S.
+        bias = q.new_zeros((1, 1, 1, s))
+        for t, weight, rows in maps["query_groups"]:
+            bias.zero_()
+            for start, stop in maps["refs"]:
+                bias[..., start:stop] = self.b_ref * weight
+            for neighbor in (t - 1, t + 1):
+                if 0 <= neighbor < len(maps["groups"]):
+                    start, stop = maps["groups"][neighbor]
+                    bias[..., start:stop] -= self.b_nb * weight
+            attend_rows(rows, bias)
         return a.out_proj(out)
 
 
@@ -307,6 +403,9 @@ class H3MotionRefSteer:
                 "logit_ref": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.1}),
                 "logit_nb": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.1}),
                 "logit_blocks": ("STRING", {"default": "0-49"}),
+                "query_roi": ("STRING", {"default": "", "tooltip": "Optional target rectangle x0,y0,x1,y1 in 0..1 coordinates (left,top,right,bottom). Blank = whole time slice. Applies only to logit biases; does not track a face or crop reference keys."}),
+                "roi_feather": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 0.5, "step": 0.05,
+                                          "tooltip": "Inward feather as a fraction of ROI width/height, rounded to weights 0,.25,.5,.75,1. Ignored for blank ROI. 0 = hard rectangle."}),
             }
         }
 
@@ -315,11 +414,13 @@ class H3MotionRefSteer:
     FUNCTION = "patch"
     CATEGORY = "minimax_h3/steering"
     DESCRIPTION = ("Reference V gain plus reference-key and adjacent-frame logit biases on motion time slices. "
+                   "Optional query_roi restricts logit biases to a target rectangle with feathered edges. "
                    "Live detection reads model features during sampling; off uses motion_tokens. "
                    "Memory headroom is estimated from the actual sampling shape. Connect the original latent directly to the sampler.")
 
     def patch(self, model, motion_tokens, ref_gain, gain_blocks, live_detect="auto", sensitivity=1.0,
-              logit_ref=0.0, logit_nb=0.0, logit_blocks="0-49"):
+              logit_ref=0.0, logit_nb=0.0, logit_blocks="0-49", query_roi="", roi_feather=0.15):
+        roi = _parse_roi(query_roi, roi_feather)
         logit_active = logit_ref > 0.0 or logit_nb > 0.0
         live = live_detect == "auto" and logit_active
         motion = None
@@ -381,14 +482,18 @@ class H3MotionRefSteer:
                     mo = state["motion"]
                 rr = state["ref_rows"]
                 gain = ref_gain if block_i in gain_ids else 1.0
-                if rr is not None and rr.numel() and ((bias and mo) or gain != 1.0):
+                has_refs = rr is not None and rr.numel() > 0
+                bias = bias and bool(mo) and (logit_nb > 0.0 or (has_refs and logit_ref > 0.0))
+                if bias or (has_refs and gain != 1.0):
                     holder = state
-                    if bias and mo:
+                    if bias:
                         if "maps" not in state:
                             im = args["img"]
                             S = int(im.shape[-2] if im.dim() == 3 else im.shape[0])
                             groups = _video_layout(layout)
-                            state["maps"] = _logit_maps(layout, groups, mo, S) if groups is not None else None
+                            with comfy.model_prefetch.pause_malloc_graph():
+                                state["maps"] = (_logit_maps(layout, groups, mo, S, roi, roi_feather, im.device)
+                                                 if groups is not None else None)
                     else:
                         # V-gain only: no bias maps, _body takes the unmasked native path.
                         holder = {"maps": None}
@@ -397,7 +502,7 @@ class H3MotionRefSteer:
                                                          holder, logit_ref, logit_nb)
                     if _DBG > 1 or block_i == 0:
                         _log("block %d steer gain=%.2f motion=%s ref_rows=%d maps=%s" % (
-                            block_i, gain, mo, rr.numel(), state.get("maps") is not None))
+                            block_i, gain, mo, rr.numel() if has_refs else 0, state.get("maps") is not None))
                 if prev is not None:
                     return prev(a2, extra)
                 return extra["original_block"](a2)
@@ -411,9 +516,10 @@ class H3MotionRefSteer:
              "logit_blocks=%s motion=%s" % (live, ref_gain, gain_blocks, logit_ref, logit_nb,
                                             logit_blocks, "live" if live else motion))
         print("[H3MotionRefSteer] native-mask on: ref_gain=%.2f gain_blocks=%s "
-              "logit_ref=%.2f logit_nb=%.2f logit_blocks=%s motion=%s"
+              "logit_ref=%.2f logit_nb=%.2f logit_blocks=%s motion=%s query_roi=%s roi_feather=%.2f"
               % (ref_gain, gain_blocks, logit_ref, logit_nb, logit_blocks,
-                 "live" if live else (motion if motion is not None else "-")))
+                 "live" if live else (motion if motion is not None else "-"),
+                 roi if roi is not None else "whole slice", roi_feather))
         return (m,)
 
 

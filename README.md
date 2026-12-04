@@ -2,6 +2,50 @@
 
 English | [简体中文](README_zh.md)
 
+## v0.2.0-roi.1: local query bias experiment
+
+Optional `query_roi` and `roi_feather` restrict `logit_ref` / `logit_nb` to a target rectangle within selected time slices. No extra sampling pass or time tokens; native RoPE, MODEL-only ports and existing parameter order are preserved. Blank ROI retains legacy whole-slice behavior. Neighbor bias now works without `ref_img`; reference bias and V gain still require reference visual rows.
+
+This is a numerically tested experiment. **Video quality improvement and superiority to De-RoPE have not been demonstrated.** Historical offline measurements and tuning advice below are not quality validation for this release.
+
+| New input | Default | Meaning |
+|---|---|---|
+| `query_roi` | empty | Normalized `x0,y0,x1,y1` (left, top, right, bottom), each in 0–1; e.g. `0.35,0.15,0.65,0.45`. Selects target queries, not reference keys. |
+| `roi_feather` | 0.15 | Inward feather width as a fraction of the rectangle's width/height on each axis. 0 = hard edge; otherwise smoothstep rounded to `0,.25,.5,.75,1` to bound grouped attention calls. Ignored for blank ROI. |
+
+Selection uses patch centers in the actual target DiT grid, including native patch padding (normally about 32×32 output pixels per token). Area-normalized RoPE coordinates are not interpreted as pixels. A rectangle containing no nonzero-weight patch centers raises a clear error. This is a fixed canvas rectangle, not face tracking; a face leaving the rectangle no longer receives direct bias there.
+
+`motion_tokens` remains **zero-based latent time-slice indices**, with repeating `(1,4,4,4,4)` frame spans, not output frame numbers divided by four. Start the controlled comparison with `live_detect=off` and explicit slices. Legacy `auto` detection is unchanged and is not a local face detector. ROI does not restrict `ref_gain`; keep it at 1 for local comparisons. Unselected queries receive no direct bias in this attention call, but later layers can propagate changes; final background pixels are not guaranteed unchanged.
+
+### Controlled comparison
+
+[examples/roi_ab.json](examples/roi_ab.json) provides node parameter arms, **not a runnable workflow**. Replace the example slices and rectangle with the actual defective region, then hold seed, inputs, references, model, sampler, steps, resolution, decoding and encoding fixed. Compare zero bias, whole-slice neighbor bias, ROI neighbor bias, ROI reference bias, and both. Strengths `0.5/1.0` and blocks `20-29` are experimental doses, not recommended defaults or validated layers.
+
+Save continuous clips, aligned original frames and face crops; evaluate identity, background, motion continuity, flicker, seams, time and peak memory. Disable the intervention if it fails or regresses. A sharper still alone is insufficient. No user-selected quality comparison input was available during this implementation; no generation job or ComfyUI restart was performed.
+
+### Validation (2026-12-04)
+
+26 tests pass on each of CPU and CUDA: independent softmax oracle; rectangular/permuted grids and time mapping; hard/feathered ROI; unselected queries; neighbor-only operation without references; zero strength; native RoPE/shape; broadcast mask and backend fallback; forward cleanup on success/failure; existing memory preparation and interface tests.
+
+```powershell
+python -B test_attention.py
+$env:H3MS_TEST_DEVICE = 'cuda'
+python -B test_attention.py
+$env:H3MS_BENCH_TOKENS = '32768'
+python -B bench_attention.py
+```
+
+Run with the Python environment containing ComfyUI dependencies. Measured with Python 3.13, PyTorch 2.13.0+cu130, RTX PRO 6000 Blackwell, 42 heads, head_dim=128, BF16, two warmups and three measurements. One observation at 32768 tokens, **attention only** (excludes model loading, QKV projection and ROI map construction):
+
+| Backend | Plain ms | Whole-slice ms | Small feathered ROI ms | Extra peak MiB: plain / whole / ROI |
+|---|---:|---:|---:|---|
+| PyTorch | 64.44 | 71.98 | 72.16 | 336.0 / 420.13 / 348.37 |
+| Kitchen INT8 | 37.19 | 51.70 | 52.99 | 1177.50 / 819.60 / 1177.50 |
+
+Small ROI selects 1568/32768 queries. Bias storage is `[1,1,1,S]`, queries are chunked at 4096, and auxiliary indices live only within one forward. **Local does not guarantee faster or lower-memory execution**: at 4096 tokens PyTorch whole-slice/ROI takes 1.15/2.00 ms. A near-full-frame feathered ROI across all time slices at 32768 tokens takes 85.77/92.03 ms for PyTorch/INT8. INT8 ROI relative RMS difference from PyTorch is about 1.69%. Full-model and long-video behavior remain unverified.
+
+---
+
 A training-free, inference-time attention-steering node for **MiniMax H3 Ref2VA** (reference image/video → video) in ComfyUI. No retraining, no weight changes: during sampling it gives attention a push — on motion-heavy time slices it forces queries to look at the reference image more and to stop copying adjacent frames, stabilizing faces and identity during fast action (anti melt-face / face-swap / character drift).
 
 - Node name: `H3 Motion Ref-Steer` (category `minimax_h3/steering`)
@@ -57,7 +101,7 @@ Latents do not pass through this node — wire the latent from `MiniMaxH3Referen
 | `logit_blocks` | `0-49` | Blocks where the logit bias applies. Block 24 had the worst neighbor hijack in measurements (40.6%); full range 0–49 recommended |
 | `live_detect` | `auto` | `auto` = detect motion slices from model features during sampling (once per forward, at the first active logit block); `off` = use `motion_tokens` |
 | `sensitivity` | 1.0 | Detection threshold factor — higher is pickier. **Not a face strength** |
-| `motion_tokens` | empty | Manual latent time slices, e.g. `89-92`. ⚠ 0-based, unit is **latent time slices, not frame numbers** (time is 4× patch-compressed). `off` + empty = logit steering fully off |
+| `motion_tokens` | empty | Zero-based latent time slices, e.g. `89-92`, with repeating `(1,4,4,4,4)` frame spans, not output frame numbers. `off` + empty = logit steering fully off |
 
 ### Recommended start
 
