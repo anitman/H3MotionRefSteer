@@ -88,7 +88,9 @@ H3 的 `DiTBlock.forward(..., attention=None)` 允许 patch 机制塞入 attenti
 
 H3 的 DiT 把 token 拼成**一条大序列** X = [text; cond; cond_audio; ref_img; ref_audio; audio; video]，长度 S；50 层 `DiTBlock` 每层都是全自注意力（任何 token 能看任何 token，官方调用写死 `mask=None`）。query 行 i 的 softmax 前打分与概率：
 
-$$s_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_{head}}},\qquad p_{ij}=\mathrm{softmax}_j(s_{ij}),$$
+$$
+s_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_{head}}},\qquad p_{ij}=\mathrm{softmax}_j(s_{ij}),
+$$
 
 其中 q、k 来自本层自己的 `qkv_proj` + RMS norm + 融合 RoPE。记 **R** 为所有 `ref_img` 段的行号集合（参考图 + 参考视频的视觉行；**不含** ref_audio 和 fl2va cond 行），**G(0…T−1)** 为 video 段按 `position_ids` 时间轴跳变切出的 latent 时间片分组。注意 `(1,4,4,4,4)` patch 化下，一个 latent 时间片 ≠ 4 个输出帧——本节点所有索引都是 **latent 片号，不是帧号**。
 
@@ -96,7 +98,9 @@ $$s_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_{head}}},\qquad p_{ij}=\mathrm{softmax}_j(s
 
 注意力前就地操作：对所有 $r\in R$，$v_r \leftarrow \gamma\, v_r$（只对这些行 `index_copy_`，绝不复制整份 V）。Q、K 没动，所以概率 $p_{ij}$ 完全不变，输出变成
 
-$$o_i=\sum_{j\notin R}p_{ij}v_j+\gamma\sum_{r\in R}p_{ir}v_r .$$
+$$
+o_i=\sum_{j\notin R}p_{ij}v_j+\gamma\sum_{r\in R}p_{ir}v_r .
+$$
 
 这里**故意没有**重新归一化：抬高 γ 只放大"捞回来的参考内容"，不移动任何概率质量——这就是"更浓 ≠ 更像"、γ 开大失真的数学解释。基线 γ = 1。
 
@@ -104,19 +108,25 @@ $$o_i=\sum_{j\notin R}p_{ij}v_j+\gamma\sum_{r\in R}p_{ir}v_r .$$
 
 设 M 为选中的动作片集合。对属于动作片 m(i) ∈ M 的 query 行 i：
 
-$$s'_{ij}=s_{ij}+\beta_{ref}\cdot\mathbf{1}[j\in R]\;-\;\beta_{nb}\cdot\mathbf{1}\big[j\in G(m-1)\cup G(m+1)\big],$$
+$$
+s'_{ij}=s_{ij}+\beta_{ref}\cdot\mathbf{1}[j\in R]\;-\;\beta_{nb}\cdot\mathbf{1}\big[j\in G(m-1)\cup G(m+1)\big],
+$$
 
 非动作片的 query 保持 $s'_{ij}=s_{ij}$（整条走原生无 mask 路径）。新分布 $p'_{ij}=\mathrm{softmax}_j(s'_{ij})$。
 
 **剂量演算。** 加 $\beta_{ref}$ 等价于把参考列的胜算（odds）乘 $e^{\beta_{ref}}$，参考质量从 $p_0$ 抬到
 
-$$p^{*}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
+$$
+p^{*}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
 \quad\Longleftrightarrow\quad
-\beta_{ref}\ge \ln\frac{p^{*}/(1-p^{*})}{p_0/(1-p_0)} .$$
+\beta_{ref}\ge \ln\frac{p^{*}/(1-p^{*})}{p_0/(1-p_0)} .
+$$
 
 注意力称重实验（E8）实测基线 $p_0\approx 7\%$，目标 ≈25%：
 
-$$\beta_{ref}\ge \ln\frac{0.25/0.75}{0.07/0.93}\approx 1.49\ \text{nats}.$$
+$$
+\beta_{ref}\ge \ln\frac{0.25/0.75}{0.07/0.93}\approx 1.49\ \text{nats}.
+$$
 
 代入核对：β=1.3 → p\* ≈ 22%；β=1.5 → ≈25%；β=1.7 → ≈29%。这就是 `logit_ref` 推荐起手 1.3~1.7 的来历。压邻帧对称地乘 $e^{-\beta_{nb}}$（崩窗入口邻帧占 33.4% vs 静区 10%，所以 `logit_nb` 从 1.5 起步）。
 
@@ -126,13 +136,20 @@ $$\beta_{ref}\ge \ln\frac{0.25/0.75}{0.07/0.93}\approx 1.49\ \text{nats}.$$
 
 每次去噪 forward 只跑一次（在第一个启用的 logit 层，其余层复用结果）。x 为本层输入特征，按片分组：
 
-$$\mu_t=\operatorname{mean}_{rows\in G(t)}\, x \ \text{(float32, 逐通道)},\qquad
-tv_t=\frac{1}{C}\sum_c\left|\mu_{t+1,c}-\mu_{t,c}\right|,$$
-$$score_t=tv_{t-1}+tv_t \qquad\text{(首尾片只有一项)}.$$
+$$
+\mu_t=\operatorname{mean}_{rows\in G(t)}\, x \ \text{(float32, 逐通道)},\qquad
+tv_t=\frac{1}{C}\sum_c\left|\mu_{t+1,c}-\mu_{t,c}\right|,
+$$
+
+$$
+score_t=tv_{t-1}+tv_t \qquad\text{(首尾片只有一项)}.
+$$
 
 退化保护：若 $\mathrm{std}(score)<0.8\cdot\mathrm{mean}(score)$，全片均匀变化（无结构/无热点）→ 不选任何动作片。否则
 
-$$thr=\mathrm{mean}(score)+\text{sensitivity}\cdot\max\!\big(\mathrm{std}(score),\,0.3\cdot\mathrm{mean}(score)\big),$$
+$$
+thr=\mathrm{mean}(score)+\text{sensitivity}\cdot\max\!\big(\mathrm{std}(score),\,0.3\cdot\mathrm{mean}(score)\big),
+$$
 
 $score_t>thr$ 的片 t 判为动作片。这是**整片级特征均值粗筛**——不是光流、不是人脸跟踪。
 

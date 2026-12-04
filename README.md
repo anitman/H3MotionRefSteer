@@ -86,7 +86,9 @@ H3's `DiTBlock.forward(..., attention=None)` lets a patch mechanism inject an at
 
 H3's DiT runs **one concatenated sequence** X = [text; cond; cond_audio; ref_img; ref_audio; audio; video] of length S; every one of the 50 `DiTBlock`s does full self-attention (any token sees any token; the official attention call hard-codes `mask=None`). For query row i, write the pre-softmax score
 
-$$s_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_{head}}},\qquad p_{ij}=\mathrm{softmax}_j(s_{ij}),$$
+$$
+s_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_{head}}},\qquad p_{ij}=\mathrm{softmax}_j(s_{ij}),
+$$
 
 where q, k come from the block's own `qkv_proj`, RMS-norm and fused RoPE. Let **R** be the set of rows of all `ref_img` segments (reference image + visual rows of reference video; excludes ref_audio and the fl2va cond rows), and let **G(0…T−1)** be the partition of the video segment into latent time slices, grouped by jumps in the temporal axis of `position_ids`. Because of `(1,4,4,4,4)` patchification, one latent slice is not 4 output frames — all slice indices in this node are latent-slice numbers, not frame numbers.
 
@@ -94,7 +96,9 @@ where q, k come from the block's own `qkv_proj`, RMS-norm and fused RoPE. Let **
 
 In-place, before attention: $v_r \leftarrow \gamma\, v_r$ for all $r\in R$ (an `index_copy_` on those rows; the whole V is never cloned). Since Q and K are untouched, the probabilities $p_{ij}$ are unchanged and the output becomes
 
-$$o_i=\sum_{j\notin R}p_{ij}v_j+\gamma\sum_{r\in R}p_{ir}v_r .$$
+$$
+o_i=\sum_{j\notin R}p_{ij}v_j+\gamma\sum_{r\in R}p_{ir}v_r .
+$$
 
 Note what is deliberately **absent**: renormalization. Raising γ amplifies the retrieved reference content without moving any probability mass — exactly why "louder ≠ more similar" and why large γ distorts. Baseline γ = 1.
 
@@ -102,19 +106,25 @@ Note what is deliberately **absent**: renormalization. Raising γ amplifies the 
 
 Let M be the selected motion slices. For query rows i belonging to a motion slice m(i) ∈ M:
 
-$$s'_{ij}=s_{ij}+\beta_{ref}\cdot\mathbf{1}[j\in R]\;-\;\beta_{nb}\cdot\mathbf{1}\big[j\in G(m-1)\cup G(m+1)\big],$$
+$$
+s'_{ij}=s_{ij}+\beta_{ref}\cdot\mathbf{1}[j\in R]\;-\;\beta_{nb}\cdot\mathbf{1}\big[j\in G(m-1)\cup G(m+1)\big],
+$$
 
 and $s'_{ij}=s_{ij}$ for every non-motion query (which then runs the completely native unmasked path). The new distribution is $p'_{ij}=\mathrm{softmax}_j(s'_{ij})$.
 
 **Dose calculus.** Adding $\beta_{ref}$ multiplies the reference columns' odds by $e^{\beta_{ref}}$, so the reference mass moves from $p_0$ to
 
-$$p^{*}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
+$$
+p^{*}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
 \quad\Longleftrightarrow\quad
-\beta_{ref}\ge \ln\frac{p^{*}/(1-p^{*})}{p_0/(1-p_0)} .$$
+\beta_{ref}\ge \ln\frac{p^{*}/(1-p^{*})}{p_0/(1-p_0)} .
+$$
 
 The attention-weighting experiment (E8) measured baseline $p_0\approx 7\%$; the target was ≈25%:
 
-$$\beta_{ref}\ge \ln\frac{0.25/0.75}{0.07/0.93}\approx 1.49\ \text{nats}.$$
+$$
+\beta_{ref}\ge \ln\frac{0.25/0.75}{0.07/0.93}\approx 1.49\ \text{nats}.
+$$
 
 Check: β=1.3 → p\* ≈ 22%; β=1.5 → ≈25%; β=1.7 → ≈29%. This is where the recommended `logit_ref` starting dose 1.3–1.7 comes from. Neighbor suppression works symmetrically — neighbor-column odds × $e^{-\beta_{nb}}$ (neighbors carry 33.4% of mass at the broken-window entry vs 10% in calm regions, which is why `logit_nb` starts at 1.5).
 
@@ -124,13 +134,20 @@ Caveat: $\beta_{ref}$ raises **all of R uniformly** — no spatial re-weighting 
 
 Run once per denoiser forward (at the first active logit block; all other blocks reuse the result). With x the block's input features and slice groups G(t):
 
-$$\mu_t=\operatorname{mean}_{rows\in G(t)}\, x \ \text{(float32, per channel)},\qquad
-tv_t=\frac{1}{C}\sum_c\left|\mu_{t+1,c}-\mu_{t,c}\right|,$$
-$$score_t=tv_{t-1}+tv_t \qquad\text{(boundary slices get one term)}.$$
+$$
+\mu_t=\operatorname{mean}_{rows\in G(t)}\, x \ \text{(float32, per channel)},\qquad
+tv_t=\frac{1}{C}\sum_c\left|\mu_{t+1,c}-\mu_{t,c}\right|,
+$$
+
+$$
+score_t=tv_{t-1}+tv_t \qquad\text{(boundary slices get one term)}.
+$$
 
 Degenerate guard: if $\mathrm{std}(score)<0.8\cdot\mathrm{mean}(score)$ the whole clip changes uniformly (no structure / no hotspots) → no motion selected. Otherwise
 
-$$thr=\mathrm{mean}(score)+\text{sensitivity}\cdot\max\!\big(\mathrm{std}(score),\,0.3\cdot\mathrm{mean}(score)\big),$$
+$$
+thr=\mathrm{mean}(score)+\text{sensitivity}\cdot\max\!\big(\mathrm{std}(score),\,0.3\cdot\mathrm{mean}(score)\big),
+$$
 
 and slice t is a motion slice iff $score_t>thr$. This is a whole-slice feature-mean heuristic — **not optical flow, not face tracking**.
 
