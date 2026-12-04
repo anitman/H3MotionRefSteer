@@ -1,144 +1,207 @@
 # H3MotionRefSteer
 
-针对 MiniMax H3（ComfyUI 本地版）**Ref2VA 参考生视频**的免训练推理期注意力干预节点：不重训、不改权重，在采样时把注意力"扶一把"——动作剧烈的时间片上强制多看参考图、少抄相邻帧，专治**大动作时溶脸、换脸、人物漂移**。
+English | [简体中文](README_zh.md)
 
-- 节点名：`H3 Motion Ref-Steer`（类别 `minimax_h3/steering`）
-- 形态：**MODEL-only**（进 MODEL、出 MODEL），不碰 latent，原始 latent 直接接采样器
-- 零额外依赖：只用 ComfyUI 内部 API，纯 Python
+A training-free, inference-time attention-steering node for **MiniMax H3 Ref2VA** (reference image/video → video) in ComfyUI. No retraining, no weight changes: during sampling it gives attention a push — on motion-heavy time slices it forces queries to look at the reference image more and to stop copying adjacent frames, stabilizing faces and identity during fast action (anti melt-face / face-swap / character drift).
+
+- Node name: `H3 Motion Ref-Steer` (category `minimax_h3/steering`)
+- Shape: **MODEL-only** (MODEL in, MODEL out). It never touches latents — connect the original latent straight to the sampler.
+- Zero extra dependencies: ComfyUI internal APIs only, pure Python.
 
 ---
 
-## 它解决什么问题
+## What it fixes
 
-H3 做 Ref2VA 时的老大难：站着不动时脸很像参考，**动作一大就溶脸、人物漂移**。机制上，注意力是逐 token、逐层自己决定的——动作剧烈时目标 token 更容易去抄"邻近帧"的现成答案（糊但省事），而不是回头看参考图（远但保真）。离线实测（见下文取证链）给出的数字是：静区 token 的注意力 42~50% 花在自己身上，崩区则把 self 的质量 −7.4pp 偷给邻帧；而参考图通道的基线本来就只有 ~7%，**不是被抢了，是本来就基本不看**。
+The classic H3 Ref2VA failure: the face matches the reference while standing still, but **melts, swaps, or drifts as soon as the action gets big**. Mechanically, attention is decided per-token, per-layer: during violent motion, target tokens prefer copying the ready-made answer from neighboring frames (blurry but cheap) instead of looking back at the reference (far but faithful). Offline forensics (see the chain below) measured it: calm-region tokens spend 42–50% of attention mass on themselves; broken-region tokens steal −7.4pp of self-mass and hand it to neighbors; and the reference channel was never the main highway anyway — baseline ~7%. It was not robbed; it was simply ignored.
 
-这个节点就是对"动作时间片"的 query 做 softmax 前的加性偏置：参考列加分、相邻时间片列减分。
+This node adds a pre-softmax additive bias for queries on "motion time slices": positive on reference columns, negative on adjacent latent time slices.
 
-## 安装
+## Install
 
-1. 确认你的 ComfyUI 支持 MiniMax H3（存在 `comfy/ldm/minimax/model.py` 和 `comfy_extras/nodes_minimax_h3.py`，即已支持 `MiniMaxH3ReferenceToVideo` 的版本），并已下载 H3 模型权重。
-2. 克隆到 `custom_nodes`：
+1. Make sure your ComfyUI supports MiniMax H3 (i.e. `comfy/ldm/minimax/model.py` and `comfy_extras/nodes_minimax_h3.py` exist — the version with the `MiniMaxH3ReferenceToVideo` node) and you have the H3 model weights.
+2. Clone into `custom_nodes`:
 
    ```bash
    cd ComfyUI/custom_nodes
    git clone https://github.com/anitman/H3MotionRefSteer.git
    ```
 
-   （没装 git 就直接下 ZIP 解压成 `custom_nodes/H3MotionRefSteer/`，保证 `__init__.py` 在该目录根部。）
-3. **重启 ComfyUI**。⚠ ComfyUI 不热重载 custom_nodes，改完代码必须重启才生效。
-4. 验证：重启后控制台出现 ComfyUI 正常加载日志；图中接入本节点并跑一次采样时，控制台会打印生效指纹：
+   (No git? Download the ZIP and unpack as `custom_nodes/H3MotionRefSteer/`, with `__init__.py` at the folder root.)
+3. **Restart ComfyUI.** ⚠ ComfyUI does not hot-reload custom_nodes; a restart is required after any edit.
+4. Verify: on the first sampled step the console prints the activation fingerprint:
 
    ```
    [H3MotionRefSteer] native-mask on: ref_gain=1.00 ... logit_ref=1.50 logit_nb=1.50 ...
    ```
 
-   看到 `native-mask on` 才算真的挂上了（这条"生效指纹"是踩过"静默空转"坑之后加的，见下文）。
+   If you do not see `native-mask on`, the intervention is not live (this fingerprint exists because the project was once bitten by silent no-ops — see Step 8 of the forensics chain).
 
-## 用法
+## Usage
 
-把原来 `MODEL` → 采样器的连线中间串上本节点即可：
+Splice the node between the model and the sampler:
 
 ```
-[加载H3模型 / MiniMaxH3ReferenceToVideo] → MODEL → [H3 Motion Ref-Steer] → MODEL → [KSampler 等采样链路]
+[Load H3 model / MiniMaxH3ReferenceToVideo] → MODEL → [H3 Motion Ref-Steer] → MODEL → [KSampler chain]
 ```
 
-latent 不经过本节点——`MiniMaxH3ReferenceToVideo` 出来的 latent 照原样接采样器。
+Latents do not pass through this node — wire the latent from `MiniMaxH3ReferenceToVideo` directly to the sampler.
 
-### 参数
+### Parameters
 
-| 参数 | 默认 | 说明 |
+| Parameter | Default | Description |
 |---|---|---|
-| `ref_gain` | 1.0 | 参考图行 V 向量的音量（1.0~6.0）。只改"捞回来的量"，**不改"看谁"**；开太大"更浓但不像" |
-| `gain_blocks` | `0-49` | V 音量生效的 DiT 层（`0-49` 或 `1,3,5` 式列表） |
-| `logit_ref` | 0.0 | 动作时间片的 query 对全部参考列的**正偏置**（nats）。修漂移主力；实测起点 **+1.3~1.7** |
-| `logit_nb` | 0.0 | 同一批 query 对**前后相邻 latent 时间片**列的减分强度（实际偏置为负）。起手 **1.5**，重灾区可到 3.0；本片自身和更远的片不动 |
-| `logit_blocks` | `0-49` | logit 偏置生效层。实测 block24 邻帧劫持最重（40.6%），建议全带 0-49 |
-| `live_detect` | `auto` | `auto` = 采样时读模型特征自检动作片（每次 forward 只在第一个启用 logit 层检测一次）；`off` = 用 `motion_tokens` 手填 |
-| `sensitivity` | 1.0 | 自检阈值系数，越大越挑剔。**不是人脸强度** |
-| `motion_tokens` | 空 | 手填 latent 时间片，如 `89-92`。⚠ 索引从 **0** 起、单位是 **latent 时间片不是帧号**（时间按 4x patch 压缩）。`live_detect=off` 且留空 = 彻底关 logit 干预 |
+| `ref_gain` | 1.0 | Volume gain (1.0–6.0) on reference rows' V vectors. Changes "how much comes back", **not "who is looked at"**; too high = "richer but less similar" |
+| `gain_blocks` | `0-49` | DiT blocks where the V gain applies (`0-49` or list `1,3,5`) |
+| `logit_ref` | 0.0 | **Positive bias** (nats) from motion-slice queries to all reference columns. The main anti-drift lever; measured starting dose **+1.3–1.7** |
+| `logit_nb` | 0.0 | Strength of the negative bias on **adjacent latent time-slice** columns for the same queries (the actual bias is negative). Start at **1.5**, up to 3.0 in heavy zones; the slice itself and far slices are untouched |
+| `logit_blocks` | `0-49` | Blocks where the logit bias applies. Block 24 had the worst neighbor hijack in measurements (40.6%); full range 0–49 recommended |
+| `live_detect` | `auto` | `auto` = detect motion slices from model features during sampling (once per forward, at the first active logit block); `off` = use `motion_tokens` |
+| `sensitivity` | 1.0 | Detection threshold factor — higher is pickier. **Not a face strength** |
+| `motion_tokens` | empty | Manual latent time slices, e.g. `89-92`. ⚠ 0-based, unit is **latent time slices, not frame numbers** (time is 4× patch-compressed). `off` + empty = logit steering fully off |
 
-### 推荐起手
+### Recommended start
 
-- **基线：`ref_gain=1.0`，只开 logit**——`logit_ref=1.5`、`logit_nb=1.5`、blocks 全带、`live_detect=auto`。
-- 核心洞察：**V 侧改"浓度"，logit 侧改"方向"，是两个正交旋钮**。身份漂移主要靠方向（logit），音量（gain）帮不上还容易失真。
-- `logit_ref` 是对参考集合**整体**均匀加分，不会帮你从"参考的背景"聚焦到"参考的五官"；想指哪打哪需要另做空间/人物对应。
-- 剂量来自离线实测（单 t、常量条件、裁切上下文），方向性可靠，绝对值请按片微调。
+- **Baseline: `ref_gain=1.0`, logit only** — `logit_ref=1.5`, `logit_nb=1.5`, blocks 0–49, `live_detect=auto`.
+- Core insight: **the V side changes concentration, the logit side changes direction — two orthogonal knobs.** Identity drift is fixed by direction (logit); volume only distorts.
+- `logit_ref` boosts the whole `ref_img` segment set uniformly; it cannot focus on "the face in the reference" vs "the background in the reference". Spatial/person correspondence is out of scope.
+- Doses come from offline measurement (single timestep, constant conditioning, cropped context): direction is reliable, absolute values need per-clip tuning.
 
-## 设计思路
+## Design: three levers
 
-### 三个杠杆
+Picture attention as a classroom where every token asks around for information, and the reference image is the standard portrait pinned on the wall:
 
-把注意力想象成"每个 token 在课堂里到处打听信息"，参考图是贴在墙上的标准像：
-
-| 杠杆 | 干什么 | 类比 | 特点 |
+| Lever | What it does | Analogy | Property |
 |---|---|---|---|
-| `ref_gain` | 参考行 V 向量乘增益 | 标准像说话更大声 | 不改 softmax 概率（找谁打听不变），只改带回内容的量 |
-| `logit_ref` | 动作片 query 对参考列加正偏置 | 强制这批学生多看墙上标准像 | 真正改注意力**方向**，修漂移主力 |
-| `logit_nb` | 动作片 query 对相邻时间片列减分 | 不许抄邻座作业 | 手术刀式，专治"抄邻帧糊弄" |
+| `ref_gain` | Scale V rows of the reference | The portrait speaks louder | Softmax probabilities unchanged; only the amount of retrieved content changes |
+| `logit_ref` | +bias on reference columns for motion queries | Make these students look at the portrait | Truly changes attention **direction**; main anti-drift lever |
+| `logit_nb` | −bias on adjacent-slice columns for the same queries | No copying the neighbor's homework | Surgical; kills "copy-the-adjacent-frame" shortcuts |
 
-"谁算动作片"由 `_live_motion` 判定：每次 forward 对每个 latent 时间片算全片空间平均特征，相邻两片均值的总变差明显高于全片平均波动的标为动作片。这是**整片级粗筛**——不是光流、不是人脸检测，可能漏掉局部小动作；不想让机器猜就 `off` + 手填。
+### Hook point: the official back door
 
-### 挂点：官方留的合法后门
+H3's `DiTBlock.forward(..., attention=None)` lets a patch mechanism inject an attention replacement; the legit entry is `ModelPatcher.set_model_patch_replace(..., "dit", ("double_block", i))`. Note that H3 does **not** support the old UNet `attn1_patch/attn2_patch` — those silently no-op on H3 (an early trap we stepped in). The official attention call hard-codes `mask=None`: the reference just sits in the sequence and the model decides how much to look. This node adds its bias on top of that zero-mask full self-attention.
 
-H3 的 `DiTBlock.forward(..., attention=None)` 允许 patch 机制塞入 attention 替身，正规入口是 `ModelPatcher.set_model_patch_replace(..., "dit", ("double_block", i))`。注意 H3 走不了老 UNet 的 `attn1_patch/attn2_patch`——那套在 H3 上**静默空转**（早期踩过的坑）。官方 attention 出口写死 `mask=None`，也就是说参考图"坐"在序列里全凭模型自觉——本节点就是在这个零 mask 的全自注意力上加偏置。
+## The math
 
-### 工程实现与取舍
+### Notation
 
-- **从不构造 S×S 大 mask**：历史序列可到 ~300k token，S×S 是显存灾难。每个 latent 时间片内所有 query、所有 head 共享同一个 key 偏置，所以只造一个 `[1,1,1,S]` 向量靠广播；query 按 4096 一块分块计算。这是本实现最核心的取舍。
-- **少动少覆盖**：动作片行数 <25% 时，先按无 mask 全量跑（保住稀疏/快速调度路径），再只覆盖选中行；没有动作片时直接走原生 `optimized_attention`，与官方路径零差异。
-- **QKV 完全复用本层**：`qkv_proj`、QK norm、融合 RoPE 内核（`rms_rope_split_half_`）跟官方同一条 fused 路径；`ref_gain≠1` 时对 V 的参考行**就地** `index_copy_` 乘增益，不复制整份 V。
-- **热路径纪律**：绝不 clone `[S,*]` 大张量；每次去噪 forward 开一块模块级 scratch（`_RUNTIME`），50 层共享，forward 结束（含中途打断）即焚，不跨 forward 泄漏、不污染 ComfyUI 的显存编译计划。
-- **显存预留**：采样准备阶段按本次 noise shape 估算 dense attention 激活量，临时抬高 `EXTRA_RESERVED_VRAM` 和 aimdo headroom，`finally` 恢复——只动采样窗口，不留全局脏状态。
-- **后端兼容**：始终走 ComfyUI 原生 dispatcher（SageAttention、kitchen INT8 等照常命中）；唯一例外是 xFormers 在 Blackwell 上对加性 mask 抛 `NotImplementedError` 时，仅该次带 mask 的调用退回 SDPA（偏置原样保留），无 mask 的错误照常抛出不吞 OOM。
+H3's DiT runs **one concatenated sequence** X = [text; cond; cond_audio; ref_img; ref_audio; audio; video] of length S; every one of the 50 `DiTBlock`s does full self-attention (any token sees any token; the official attention call hard-codes `mask=None`). For query row i, write the pre-softmax score
 
-## 思考过程：这颗节点是怎么被取证逼出来的
+$$s_{ij}=\frac{q_i\cdot k_j}{\sqrt{d_{head}}},\qquad p_{ij}=\mathrm{softmax}_j(s_{ij}),$$
 
-这颗节点不是拍脑袋设计的，是一串 A/B 和回归实验一路缩小嫌疑范围缩出来的（取证全档在作者本机 `output/ab/forensics_20261126/`）。按时间摆：
+where q, k come from the block's own `qkv_proj`, RMS-norm and fused RoPE. Let **R** be the set of rows of all `ref_img` segments (reference image + visual rows of reference video; excludes ref_audio and the fl2va cond rows), and let **G(0…T−1)** be the partition of the video segment into latent time slices, grouped by jumps in the temporal axis of `position_ids`. Because of `(1,4,4,4,4)` patchification, one latent slice is not 4 output frames — all slice indices in this node are latent-slice numbers, not frame numbers.
 
-**第 0 步：先怀疑自己的眼睛。** 最初"采样中途 x0 预览脸好好的、出片却崩"——后来发现预览节点在 `preview_frames=1` 时 linspace 出 `[0]`，全程只解第一个 token，看到的"没崩的脸"永远是第一帧。教训：**定罪前先验观测工具本身**。
+### Lever 1 — reference V gain (concentration, direction-preserving)
 
-**第 1 步：native 全流解码 vs 孤立 token 解码。** 同一份崩坏 latent，整段走原生 VAE（带 5-token 因果时间窗）解码 vs 单 token 抠出来裸解：崩窗 tok88 前者拉普拉斯锐度 0.0011~0.0013，后者 0.0106——孤立解出来的图锐 5 倍、身体人形还在但**没有五官**。对照静区两种解法锐度基本一致。→ 案子劈成两级：**身体级"人形消失"发生在解码层**（上下文把画面搅了）；**脸部级"没五官"连孤立解码都没有**——latent 里本来就没写进去，是模型的锅。后者归本节点管。
+In-place, before attention: $v_r \leftarrow \gamma\, v_r$ for all $r\in R$ (an `index_copy_` on those rows; the whole V is never cloned). Since Q and K are untouched, the probabilities $p_{ij}$ are unchanged and the output becomes
 
-**第 2 步：给 VAE 洗清嫌疑。** 真实武打片段 encode→decode 往返：快帧保留 89.3% 锐度、慢帧 96.9%，结构零错误。→ "VAE 解不了快动作"排除，快动作只有一层"变软税"。锅在**生成交付的 latent 干不干净**。
+$$o_i=\sum_{j\notin R}p_{ij}v_j+\gamma\sum_{r\in R}p_{ir}v_r .$$
 
-**第 3 步：own-vs-prev 回归，定罪解码器的因果窗口。** 崩窗 tok88 对自身帧 R² 塌到 0.548、对**上一帧 R²=0.619 反超**——旧帧内容泼进了当前帧 = 解码器因果注意力窗口对齐失败。（顺带：视觉模型看缩略图判了三次三个方向，全部废弃——这种定量只能像素回归，不能靠眼睛。）
+Note what is deliberately **absent**: renormalization. Raising γ amplifies the retrieved reference content without moving any probability mass — exactly why "louder ≠ more similar" and why large γ distorts. Baseline γ = 1.
 
-**第 4 步：上下文重置当"诊断性治疗"。** 崩窗入口处切断、分段独立解码：tok88 的 own-R² 从 0.548 拉到 0.959，入口帧重置即痊愈；但 tok91/92 重置不重置都趴在 0.11~0.32——**latent 本身就是垃圾叠加态，谁也救不了**。→ 责任田划清：窗口入口第一帧=解码器罪（姊妹工作 H3DecodeSteer 管）；窗口体内=生成端罪——**本节点的辖区**。
+### Lever 2 — pre-softmax logit bias (direction)
 
-**第 5 步：注意力称重，拿到作案动机的数字。** 离线加载 34G UNET + 真 refmod，逐块手算 softmax，把每个 query 的注意力按"自己/邻帧/更远/参考/文本/音频"分桶：静区=抄自己（dt0 占 0.42~0.50）；崩区=从自己身上偷质量给邻帧（self −7.4pp、邻帧 +8.1pp，窗口入口邻帧占比 33.4%）；**ref 从来不是主渠道**（基线 ~7%，崩了也只掉 1 个点）。→ 直接给出干预剂量：ref 抬到 25% 至少要 +1.3~1.7 nats（`logit_ref` 起点）；压邻帧从 −1.5/−3.0 起步（`logit_nb`）。
+Let M be the selected motion slices. For query rows i belonging to a motion slice m(i) ∈ M:
 
-**第 6 步：先试 RoPE 相位，撞了天花板，换武器。** 节点第一版其实是用 RoPE 相位偏移给邻帧降权的，离线扫参发现硬上限：时间频率谱 16 个通道里只有约 5 个真正区分相邻 token，最高频通道还混叠，alpha 到 1.2~1.6 饱和。根因：**门在内容 logits 上**——Wq/Wk 在训练里学会了"大动作时不回头看清晰参考"（训练 GT 动作期本来就糊），RoPE 相位这把钥匙开不了这把锁。必须直接改 attention score 本身 → **logit 偏置方案诞生**，RoPE 那套整个删掉。
+$$s'_{ij}=s_{ij}+\beta_{ref}\cdot\mathbf{1}[j\in R]\;-\;\beta_{nb}\cdot\mathbf{1}\big[j\in G(m-1)\cup G(m+1)\big],$$
 
-**第 7 步：分层 A/B，参数定型。** `logit_ref`/`logit_nb` 对小脸保持和人物漂移有效；`ref_gain` 单独开大反而"更浓但不像"——V 增益只改捞回的量、不改看谁的方向。→ **方向靠 logit、浓度归浓度，`ref_gain=1` 为基线**。
+and $s'_{ij}=s_{ij}$ for every non-motion query (which then runs the completely native unmasked path). The new distribution is $p'_{ij}=\mathrm{softmax}_j(s'_{ij})$.
 
-**第 8 步：两次"静默空转"事故塑造了工程纪律。**
-- 旧版 logit 走 `flex_attention score_mod`，在 Windows cp936 环境触发 GBK `UnicodeDecodeError` 后**静默退回无 mask attention**——旧日志 2275 条全部 flex=False，那些跑次里参数非零但等于没干活。教训：**干预必须带生效指纹**（现在每次 patch 打 `[H3MotionRefSteer] native-mask on:` banner，mask 契约进测试断言）。
-- v2 时期两段式采样"第 3 步必 OOM"：查出 gain 路径每层整份 clone V（≈5 GiB×50 层/step）和拿 `data_ptr()` 做键的缓存钉住 292 MB 旋转表两个泄漏。修法：就地 `index_copy_` + LRU-1，并立下"热路径绝不 clone `[S,*]`、forward 级 scratch 用完即焚"的实现纪律。
+**Dose calculus.** Adding $\beta_{ref}$ multiplies the reference columns' odds by $e^{\beta_{ref}}$, so the reference mass moves from $p_0$ to
 
-> 一句话总结路径：**先验工具 → native/iso-tok 劈开解码罪与模型罪 → 往返实验给 VAE 脱罪 → 回归+重置锁定因果窗口 → 注意力称重拿到剂量 → RoPE 天花板逼出 logit 方案 → 分层 A/B 定参。**
+$$p^{*}=\frac{e^{\beta}\,O_0}{1+e^{\beta}\,O_0},\qquad O_0=\frac{p_0}{1-p_0}
+\quad\Longleftrightarrow\quad
+\beta_{ref}\ge \ln\frac{p^{*}/(1-p^{*})}{p_0/(1-p_0)} .$$
 
-## 测试与性能
+The attention-weighting experiment (E8) measured baseline $p_0\approx 7\%$; the target was ≈25%:
 
-`test_attention.py`（本仓 `.gitignore` 忽略，作者本地保留）：CPU 与 CUDA 各 15 项——独立 softmax 参考解验证两种偏置及组合、未选 query 与官方输出逐位一致、零偏置=原生路径、V 增益不动 Q/K、后端 mask 契约、不支持 mask 时的回退、MODEL-only 接口、显存预留的失败恢复等。
+$$\beta_{ref}\ge \ln\frac{0.25/0.75}{0.07/0.93}\approx 1.49\ \text{nats}.$$
 
-`bench_attention.py`（缩小规模基准，32768 token 单观测）：PyTorch 后端偏置开销 +15%、kitchen INT8 +39%，INT8 与 PyTorch 输出 RMS 差 ~1.69%。**不等于整条工作流的开销**。
+Check: β=1.3 → p\* ≈ 22%; β=1.5 → ≈25%; β=1.7 → ≈29%. This is where the recommended `logit_ref` starting dose 1.3–1.7 comes from. Neighbor suppression works symmetrically — neighbor-column odds × $e^{-\beta_{nb}}$ (neighbors carry 33.4% of mass at the broken-window entry vs 10% in calm regions, which is why `logit_nb` starts at 1.5).
 
-## 已知边界（诚实清单）
+Caveat: $\beta_{ref}$ raises **all of R uniformly** — no spatial re-weighting inside the reference ("look at the face, not the background"). That would need spatial/person correspondence, deliberately out of scope.
 
-- **未做完整 Ref2VA 成片 A/B**、长视频（~300k token）、并发、多个 dit 替换节点叠加、ROCm/MPS 验证；**不宣称画质已改善**。
-- Live 检测是时间片级均值法：可能漏局部脸部动作，出现过 5,10,15… 的周期性选择（原因未定位）。
-- 第三方 attention override 若自己无视 mask，本节点的偏置会被它吃掉；其他 dit block 替换若丢掉 `args["attention"]` 会互相覆盖。
-- 取证剂量来自单 t=500、常量条件、裁切上下文的离线实测：方向性可靠，绝对剂量按片微调。
-- 本节点不改 ComfyUI core、不改 VAE、不动 reference noise 参数。
+### Live motion detection (`auto`)
 
-## 调试
+Run once per denoiser forward (at the first active logit block; all other blocks reuse the result). With x the block's input features and slice groups G(t):
 
-环境变量 `H3MS_DEBUG=1`（forward 级）/ `2`（block 级）输出显存与生效日志到 `h3ms_debug.log`。⚠ 仓库里（如果存在）的旧日志不代表当前运行，以本次启动的 `native-mask on` banner 为准。
+$$\mu_t=\operatorname{mean}_{rows\in G(t)}\, x \ \text{(float32, per channel)},\qquad
+tv_t=\frac{1}{C}\sum_c\left|\mu_{t+1,c}-\mu_{t,c}\right|,$$
+$$score_t=tv_{t-1}+tv_t \qquad\text{(boundary slices get one term)}.$$
 
-## 姊妹项目
+Degenerate guard: if $\mathrm{std}(score)<0.8\cdot\mathrm{mean}(score)$ the whole clip changes uniformly (no structure / no hotspots) → no motion selected. Otherwise
 
-解码端的同类工作见 `H3DecodeSteer`（同为 custom_nodes，官方文件零改动的运行时影子方案：`xtime_strength` 跨帧负偏置、`clip_reset` 硬切 clip 混合、`twindow` LTX 式硬时间窗）。采样端管"latent 里写没写进去"，解码端管"写进去了没解出来"，两边辖区在上面的取证链里划清。
+$$thr=\mathrm{mean}(score)+\text{sensitivity}\cdot\max\!\big(\mathrm{std}(score),\,0.3\cdot\mathrm{mean}(score)\big),$$
 
-## 许可
+and slice t is a motion slice iff $score_t>thr$. This is a whole-slice feature-mean heuristic — **not optical flow, not face tracking**.
 
-暂未附带许可证；使用前请先联系作者。
+### Why not RoPE phase (the failed v1)
+
+The first version tried to down-weight adjacent tokens by shifting the temporal RoPE phase (parameter `alpha`). Offline sweeps hit a hard ceiling: of 16 temporal frequency channels only ~5 genuinely distinguish adjacent tokens, and the highest-frequency one is aliased (6.667 rad ≈ 2π+0.38 — the position encoding itself declares "neighbor ≈ self"), so the effect saturates at alpha ≈ 1.2–1.6. Root cause is structural: the gate lives in the **content** logits — W_q/W_k learned during training (where action-period ground truth was blurry) to stop looking back at crisp references during action. A phase key cannot open a content lock; only direct pre-softmax score intervention works. The whole alpha/blocks/ramp stack was subsequently deleted.
+
+### Memory & complexity (engineering math)
+
+- A naive additive mask is S×S. At S ≈ 3×10⁵ tokens that is 9×10¹⁰ elements × 2 B = 1.8×10¹¹ B ≈ 168 GiB — impossible.
+- This implementation: inside one time slice **every query and every head shares the same key bias**, so a single vector b ∈ R^{1×1×1×S} broadcasts: b[R]=+β_ref, b[adjacent]=−β_nb. Memory: S·2 B ≈ 0.6 MB at 300k tokens. Queries are chunked 4096 rows per kernel call. (This is the single most important trade-off in the codebase.)
+- Sparse-friendly rule: if motion rows < S/4, the whole sequence first runs **unmasked** native attention (keeping sparse/fast dispatch), then only motion rows are recomputed and overwritten; otherwise a span-partitioned preallocated output is used.
+- Attention compute itself stays O(S²) — the wins are memory and dispatch, not asymptotics. Measured overhead at 32768 tokens (single observation): +15% (PyTorch backend), +39% (kitchen INT8).
+- Sampling headroom: from the noise shape (B, C, F, H, W), tokens = B·F·⌈H/2⌉·⌈W/2⌉ and the reservation is tokens × 34048 × 2 B × 1.15 — an empirical per-token dense-attention activation estimate carried over from earlier versions. It is raised only inside the prepare-sampling window and restored in `finally` (even on exception); a higher existing reservation is never lowered.
+
+## How we got here: the forensic chain
+
+This node was argued into existence by a chain of A/B tests and regression experiments (full evidence archive in the author's local `output/ab/forensics_20261126/`), not designed at a whiteboard:
+
+**Step 0 — doubt your eyes first.** "x0 previews look fine mid-sample, but the final video is broken" turned out to be a preview node that, with `preview_frames=1`, always decoded only token 0 — the "fine face" was always frame 1. Lesson: validate the measurement tool before arraigning anyone.
+
+**Step 1 — native vs isolated-token decode.** Same broken latent, two knives: full-stream native VAE decode (5-token causal window) gave sharpness lapvar ≈ 0.0011–0.0013 at the broken tok88; decoding the single token with zero temporal context gave 0.0106 — **5× sharper, body still human-shaped, face with no features**. Calm tokens agreed between methods (<10%). → The case splits in two: body-level "figure vanishing" happens **in the decoder** (context smears it); face-level "no features" survives even isolated decoding — the latent never contained it. That is the model's fault, and this node's jurisdiction.
+
+**Step 2 — acquit the VAE.** Encode→decode round trips on real fight footage keep 89.3% sharpness on fast frames vs 96.9% on slow ones, zero structural errors. → "the VAE can't decode fast motion" excluded; fast motion only pays a mild softness tax. The question is whether **generation writes clean latents**.
+
+**Step 3 — own-vs-prev regression convicts the causal window.** For the broken tok88, R² against its own frame collapses to 0.548 while R² against the *previous* frame wins at 0.619 — old-frame content splashed onto the current frame = the decoder's causal attention window misalignment. (Side note: vision models looking at thumbnails judged three different directions in three tries — discarded. Quantitative claims need pixel regression, not eyeballs.)
+
+**Step 4 — context reset as diagnostic treatment.** Cutting the broken window at its entrance and decoding segments independently lifts tok88's own-R² from 0.548 to 0.959 — entrance-frame reset cures it; tok90 is fine either way. But tok91/92 stay at 0.11–0.32 reset or not — **the latent itself is a garbage superposition; nobody can save it**. → Responsibility split: window-entrance frame = decoder's crime (the sister project handles it); inside the window = generator's crime — **this node's territory**.
+
+**Step 5 — attention weighing gives the motive numbers.** Loading the 34 GB UNET + a real refmod offline and hand-computing softmax per block, bucketing each query's attention into self / neighbors / far / reference / text / audio: calm = copies itself (dt0 0.42–0.50); broken zone = steals from itself to give neighbors (self −7.4pp, neighbors +8.1pp, window entry at 33.4% neighbor share vs 10% calm); **the reference was never a main channel** (baseline ~7%, drops only ~1pp when broken). → Intervention doses come straight out: +1.3–1.7 nats to lift ref to ~25% (see dose calculus above), neighbor suppression starting at 1.5–3.0.
+
+**Step 6 — try RoPE phase, hit the ceiling, swap weapons.** See "Why not RoPE phase" above — this is what forced the logit-bias design.
+
+**Step 7 — layered A/B fixes the defaults.** `logit_ref`/`logit_nb` measurably help small-face retention and character drift; large `ref_gain` alone makes it "richer but less like the reference" — V gain changes the amount recovered, never the direction (E8 showed ref loses on direction; volume cannot win a competition it is not entering). → **Direction via logits, concentration via gain, `ref_gain=1` baseline.**
+
+**Step 8 — two silent-no-op accidents shaped the engineering discipline.**
+- The old logit path via `flex_attention score_mod` hit a GBK `UnicodeDecodeError` on Windows cp936 and **silently fell back to unmasked attention**: 2275 log lines all flex=False — parameters nonzero, work zero. Lesson: **every intervention must ship with an activation fingerprint** (today's `native-mask on` banner; the mask contract is in test assertions).
+- v2's two-stage sampling "always OOMs at step 3": two leaks — a full V `clone()` per layer (~5 GiB × 50 layers/step) shattering the VRAM pool, and a `data_ptr()`-keyed cache pinning a 292 MB rotation table every step. Fixes: in-place `index_copy_` + LRU-1, and the standing rule "never clone [S,*] on the hot path; per-forward scratch is incinerated on exit".
+
+> One-line summary: **verify the tools → native/iso-tok split decoder crime vs model crime → round-trips acquit the VAE → regression + reset pin the causal window → attention weighing yields the dose → the RoPE ceiling forces logits → layered A/B fixes parameters.**
+
+## Implementation & trade-offs
+
+- **Never build S×S masks**; one broadcast key-bias vector per slice; queries in 4096-row chunks.
+- **Minimal overwrite**: motion rows <25% → full unmasked pass first, then recompute only motion rows; zero motion rows → native `optimized_attention`, bit-identical to the official path.
+- **QKV fully reuses the block**: `qkv_proj`, QK norm, and the fused RoPE kernel (`rms_rope_split_half_`) on the same fused path as official; V gain is an in-place `index_copy_` on reference rows only.
+- **Hot-path discipline**: never clone `[S,*]` tensors; one module-level scratch (`_RUNTIME`) per denoiser forward, shared by all 50 blocks, destroyed on exit (including interrupted steps) — no cross-forward leaks, no pollution of ComfyUI's memory allocation plan.
+- **Backend compatibility**: always the native ComfyUI dispatcher (SageAttention, kitchen INT8, etc. still hit); the single exception is xFormers on Blackwell raising `NotImplementedError` for additive masks, in which case only that masked call falls back to SDPA with the bias preserved; unmasked errors propagate — OOM is never swallowed.
+
+## Tests & performance
+
+`test_attention.py` (kept locally; ignored by this repo's `.gitignore`): 15 checks each on CPU and CUDA — independent-softmax reference solutions for both biases and their composition, bit-exact agreement with the official path on unselected queries, zero-bias = native path, V gain leaves Q/K untouched, backend mask contract, fallback when masked kernels are unavailable, MODEL-only interface, VRAM-reservation failure recovery.
+
+`bench_attention.py` (reduced-scale bench, 32768 tokens, single observation): +15% overhead (PyTorch biased vs unbiased), +39% (kitchen INT8); INT8-vs-PyTorch output RMS difference ~1.69%. **Not** whole-workflow overhead.
+
+## Known limits (honest list)
+
+- **No full Ref2VA finished-clip A/B yet**; no long-video (~300k token), concurrency, multi-override stacking, ROCm/MPS validation. We do **not** claim image quality is improved.
+- Live detection is a slice-level mean heuristic: can miss local face motion; periodic selections (5,10,15…) have been observed (cause not located).
+- A third-party attention override that ignores masks will swallow this node's bias; other `dit` block replacements that drop `args["attention"]` will clobber it.
+- Forensic doses come from a single t=500, constant-conditioning, cropped-context offline measurement: direction reliable, absolute dose needs per-clip tuning.
+- This node does not modify ComfyUI core, the VAE, or reference-noise parameters.
+
+## Debugging
+
+`H3MS_DEBUG=1` (per-forward) / `2` (per-block) writes memory and activation logs to `h3ms_debug.log`. ⚠ Old logs (if any exist) do not describe the current run — trust the current startup's `native-mask on` banner.
+
+## Sister project
+
+The decode-side counterpart is `H3DecodeSteer` (also a custom_node; zero official-file edits via instance-level shadow methods installed only inside decode contexts: `xtime_strength` cross-frame negative bias, `clip_reset` hard clip joins, `twindow` LTX-style hard temporal window). The sampling side decides whether the detail is written into the latent; the decode side decides whether what was written survives decoding — the two jurisdictions are delimited by the forensic chain above.
+
+## License
+
+No license attached yet; contact the author before use.
